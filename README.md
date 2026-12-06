@@ -1,803 +1,464 @@
-# Restaurant payouts: what RedLotus holds and what it has paid
+# Admin payouts screens: record restaurant payouts from the app
 
-> **Status:** Draft for Ankit's review (2026-12-06). Documentation only.
-> No application code, migration, policy or Edge Function was changed to produce it.
-> Every SQL, TypeScript and JSON snippet here is **illustrative**. None of it is a migration, and none of it should be run.
-> Implementation starts only after Ankit approves this document and the open decisions in §15.
+> **Status:** Approved by Ankit (2026-12-07: AP1–AP11 and Q1–Q5 **as recommended**). **Not built yet.** Next: implementation on branch `feat/admin-payouts` (§10, §11).
+> The SQL, TypeScript and JSON below are the design, not final code.
 
-Related: [06 Financial overview](restaurant-dashboard-enhancements/06-financial-overview-technical-design.md) (Earnings, migration 037; gap **G2 "payout records"** is what this plan fills), [07 Offers](restaurant-dashboard-enhancements/07-offers-promotions-technical-design.md) (restaurant-funded discounts, 038/039), [distance_based_delivery_plan.md](distance_based_delivery_plan.md) (022: commission, `order_settlement`), [v2_deferred_issues.md](v2_deferred_issues.md) §7.2 ("owner-facing settlement screen").
+Related: [restaurant_payouts_plan.md](restaurant_payouts_plan.md) (migration 041: the ledger, the `private` tools, the owner Payouts tab; §6.8 is the SQL runbook this plan replaces for everyday use). CLAUDE.md's rule *"No `/admin` routes. Ankit is sole admin and uses Supabase Dashboard directly. Revisit in v2."* is revisited here (AP1).
 
 ---
 
 ## 1. Summary
 
-Every restaurant partner should be able to answer two questions from the dashboard, the way Zomato and Swiggy partners can:
+RedLotus pays each restaurant every week by UPI, bank transfer or cash, from outside the app. **That doesn't change.** What changes is how a payment is *recorded*. Today Ankit copies restaurant ids, dates, amounts and UTRs into SQL in the Supabase SQL Editor (041 §6.8). This plan adds a small admin area to the same app, on the website and in the Android app, that only the admin account can open. In it Ankit can:
 
-1. **How much of my money is still with RedLotus?** Earnings from delivered orders that RedLotus has collected in cash but not yet paid out.
-2. **How much has RedLotus paid me, when, and for which orders?** Each transfer, the window of orders it covers, the reference number, and the order-by-order breakdown.
+1. **See who is owed what this week:** the amount per restaurant, who is late, and which restaurants have orders that were never marked delivered.
+2. **Pay one restaurant:** check its orders and the exact amount, copy the amount, transfer it from his UPI app, then record the payment (method, UTR, time) in one form. The owner sees it at once and gets the "Payout sent" push, exactly as today.
+3. **Look up any payout** across all restaurants (by restaurant or UTR), open it, and void a recording mistake with a reason.
 
-RedLotus records each transfer once, from the Supabase SQL Editor, for a restaurant and a **time window** (normally one Monday–Sunday week). Recording it marks every delivered order of that window as paid, so the restaurant's screen moves those earnings from **With RedLotus** to **Paid to you**.
+Every action goes through the **same database functions** as the SQL runbook, so the same guards apply: the amount must match the orders, a UTR can be used once, paid weeks never overlap, and the ledger is append-only. The screen can't record anything the SQL Editor couldn't.
 
 | Item | Decision |
 |---|---|
-| What a restaurant is owed per order | `order_settlement.restaurant_payout` (order value − commission − the restaurant's own offer share). Already computed and already shown on Earnings. **No new money formula.** |
-| When an order becomes payable | When it is **delivered** (`status = 'completed'`) and has a commission snapshot (placed after the 16 Sep 2026 cutover) |
-| Payout cycle | **Weekly, Monday–Sunday IST**, by the day the order was **placed**; paid by the following **Wednesday** (PD1, Ankit 2026-12-06) |
-| Subscription fee | **Collected separately**, never deducted from a payout (PD2, Ankit 2026-12-06) |
-| Payments made before this feature | **One opening entry per restaurant**: "Settled before payout tracking", up to a date Ankit gives (PD3, Ankit 2026-12-06) |
-| Who records payouts, and where | **Ankit, in the SQL Editor**, through `private.*` functions (PD4, Ankit 2026-12-06). No admin screen in v1. |
-| What the owner sees | A new **Payouts** tab: With RedLotus (ready for payout + this week so far), Paid to you, the payout history and each payout's orders. The Earnings page shows which orders are paid. |
-| New data | Three ledger tables: `restaurant_payouts`, `restaurant_payout_orders`, `restaurant_payout_adjustments` (migration **041**) |
-| Access | Owners read only through SECURITY DEFINER RPCs scoped to their own restaurant. No client role can read or write the tables. |
+| Where | `/admin/payouts` in the existing React app, as a lazy chunk. Customers and owners never download it. |
+| Who | Accounts with `users.role = 'admin'`, set by Ankit in the Table Editor. No client can set a role (migration 024). |
+| Money movement | **None.** The app records transfers made outside it. Sending money through a payouts API is out of scope (§12). |
+| Backend | Migration **042**: seven admin RPCs as thin SECURITY DEFINER wrappers over 041's `private` tools, plus `recorded_by` / `voided_by` on `restaurant_payouts` |
+| Security | Every admin RPC checks the admin role on the server, and the whole admin area needs a second factor: an authenticator-app code (AP4). |
+| SQL Editor | Keeps working unchanged: the fallback, the opening settlements, bulk fixes |
+| Owner side | No change |
+| Version | 1.11.0 (OTA; no native change) |
 
 ---
 
 ## 2. Background
 
-### 2.1 How the money moves today (COD, RedLotus riders)
+### 2.1 What recording a payout costs today
 
-```
-Customer ──pays total_amount in cash──► RedLotus rider ──deposits──► RedLotus
-RedLotus ──pays the restaurant its earnings (offline, no record in the app)──► Restaurant
-Restaurant ──pays its monthly subscription separately (UPI / cash)──► RedLotus
-```
+The runbook (041 §6.8) is five steps per restaurant in the SQL Editor:
+1. `payouts_due()`.
+2. Copy the `preview_sql` and run it.
+3. Read the warnings.
+4. Transfer the money.
+5. Edit the `record_sql`: replace `<YYYY-MM-DD HH:MI+05:30>` and `<UTR>`, and change the method if it isn't UPI.
 
-The second arrow is the gap. Since the 16 Sep 2026 cutover RedLotus collects the cash for every order and pays restaurants by hand. The app knows what each restaurant has **earned** (Earnings, 037), but not what has been **paid**. So it can't tell an owner what RedLotus still holds.
-
-> **Correction to 06 §2.1.** 06 said the subscription is "netted on the statement, offline". Ankit confirmed on 2026-12-06 that it is **collected separately**. Payouts therefore never carry a subscription line, and the Earnings copy that points to "your monthly statement" changes (§9.6).
+The error-prone parts are the pasted UUIDs and dates, the timestamp format, and the adjustments JSON. In practice it needs a computer: the SQL Editor is hard to use on a phone, so a payment made from the phone is recorded later, from memory. Nothing records *who* recorded a payout.
 
 ### 2.2 What already exists and is reused
 
-| Piece | Where | Used for |
-|---|---|---|
-| `order_settlement` view (038's version) | 022 → 027 → 037 → 038 | The per-order amount: `restaurant_payout = items_subtotal − commission − restaurant_funded_discount`, plus `has_commission_snapshot` |
-| `order_commissions` snapshot | 022, 038 (`commission_base`) | Commission is fixed at placement, so a renegotiation never changes what an old order pays |
-| `private.caller_restaurant_id()` | 035 | Owner scoping (`NOT_RESTAURANT_OWNER:` for anyone else) |
-| `private.ist_iso()` | 036 | IST timestamps in RPC answers |
-| `owner_financial_summary`, `owner_earnings_orders` | 037, replaced in 038 | Gain payout fields (§8.5) |
-| `idx_orders_restaurant_created`, `idx_orders_restaurant_status` | 035, 003 | The unpaid-orders reads |
-| `send-push` + Database Webhook pattern | 020 | The "payout sent" push (Phase D) |
-| The SQL Editor helper pattern (`private.admin_cancel_order`) | 035 | How Ankit records payouts |
+- **The 041 tools**, which hold all validation: `private.payouts_due`, `payout_preview`, `record_payout`, `void_payout`, the `private.unpaid_settlement` view and `private.payout_json`.
+- **The owner Payouts code:**
+  - `payoutFormat.ts`: dates, windows, method labels, adjustment wording, the voided text;
+  - `payoutTypes.ts` and the parsers in `payoutsApi.ts`;
+  - the `PayoutDetailsSheet` layout;
+  - the `PAYOUT_*` copy in `ownerErrors.ts`.
+- **Design-system primitives:** `Sheet`, `Dialog`, `SegmentedControl`, `InlineNotice`, `ListRow`, `Card`, `Badge`, `Chip`, `Skeleton`, `EmptyState`, `Button`, `SearchField`, `SectionHeader`.
+- **`ProtectedRoute`** already accepts `role="admin"`, though no route uses it yet.
+- **The `restaurant-payouts-push` webhook** (041, created 2026-12-06) fires on every new `restaurant_payouts` row, whichever path inserts it, so the push needs no change.
 
-### 2.3 What partners expect (the Zomato / Swiggy pattern)
+### 2.3 The admin role today
 
-The pattern restaurant partners already know from the large platforms is a **weekly payout cycle** with:
-- an **upcoming payout** figure for the week that has ended, with an expected date;
-- a running figure for the **current week**;
-- a list of **past payouts**, each with its date, amount, bank reference (UTR) and the cycle it covers;
-- each payout's **breakdown** (order value, commission, discounts the restaurant funded, adjustments, net amount) and its **orders**.
+- `user_role` has `admin`.
+- Login: `loginDestination` sends an admin to `/`, and `/partner/login` (email + password) serves owners and the admin.
+- RLS (002): `*_admin_*` policies let an admin read and write `users`, `restaurants`, `menu_items` and `orders`.
+- 035: an admin signed in to the app may cancel any open order.
 
-This plan provides all of these. It leaves out the platforms' tax lines (TDS / TCS) until RedLotus's CA answers RD20 (§14), and leaves out automatic bank transfers (§14).
+The payout ledger itself has **no client grant at all**, not even for an admin, so admin access must come through RPCs (§5).
 
 ---
 
 ## 3. Decisions
 
-Decided by Ankit on 2026-12-06: PD1–PD4. Recommended and waiting for approval: PD5–PD16 (§15 lists them as questions).
-
 | # | Decision | Status |
 |---|---|---|
-| **PD1** | Weekly cycle, Monday 00:00 – Sunday 23:59 IST. Paid by the following Wednesday. | **Decided** |
-| **PD2** | The subscription is collected separately and never appears in a payout. | **Decided** |
-| **PD3** | Orders paid before this feature are settled with one **opening settlement** per restaurant, up to a date Ankit gives. There is no detail per transfer. | **Decided** (the dates are still needed, §15 Q1) |
-| **PD4** | Payouts are recorded in the SQL Editor through `private` functions. No admin screen, no `/admin` route. | **Decided** |
-| **PD5** | An order belongs to the week it was **placed** (`created_at`, IST), the same rule as Sales, Earnings and the old statement. It becomes payable only once delivered. | Recommended |
-| **PD6** | An order delivered after its week was paid (for example, stuck in "Out for delivery") is **carried over** into the next payout automatically, labelled "from an earlier week". Nothing is ever stranded. | Recommended |
-| **PD7** | The recorded amount must equal the computed amount **to the paisa**. Any difference must be a named adjustment line. Otherwise the record is refused. | Recommended |
-| **PD8** | Adjustments exist in v1 as optional credit / deduction lines, each with a reason the restaurant can read. Usually there are none. | Recommended |
-| **PD9** | Orders RedLotus cancels **after the kitchen accepted** are not payable automatically. Compensation, if any, is a credit adjustment. | Recommended; the policy itself is §15 Q2 |
-| **PD10** | A payout is never edited or deleted. A mistake is **voided** (its orders become unpaid again) and recorded again. The owner sees a voided entry as "Cancelled entry" with the reason. | Recommended |
-| **PD11** | A new **Payouts** tab next to Earnings. RD17 ("only Earnings shows commission") is extended to Payouts, also statement-style. The live board still never shows money owed. | Recommended |
-| **PD12** | A push to the owner when a payout is recorded ("Payout sent: ₹4,620.00"). | Recommended (Phase D) |
-| **PD13** | A payout window must have ended (last day ≤ yesterday, IST). Paid windows of one restaurant never overlap (an exclusion constraint). | Recommended |
-| **PD14** | UPI and bank transfers need a reference (UTR). A reference can't be used by two live payouts. | Recommended |
-| **PD15** | The opening settlement shows its period, order count and computed amount, labelled "Settled before payout tracking". | Recommended |
-| **PD16** | The owner sees "Expected by Wed 9 Dec". After that date, "Taking longer than usual", with the partner WhatsApp. | Recommended |
+| **AP1** | **`/admin` routes become allowed, for payouts only.** CLAUDE.md's "No `/admin` routes" becomes "Only `/admin/payouts`; everything else stays in the Dashboard." | **Decided**, Ankit 2026-12-07 |
+| **AP2** | **Same app, not a separate site.** It shares login, primitives, deploys and the Android app. It is a lazy chunk, and customers and owners never download it (the same invariant as the owner dashboard). | **Decided**, Ankit 2026-12-07 |
+| **AP3** | **The server is the only gate.** Every admin RPC starts with `private.require_admin()`; the route guard only decides what to show. | **Decided**, Ankit 2026-12-07 |
+| **AP4** | **A second factor for the admin area:** a 6-digit code from an authenticator app (Supabase MFA, TOTP), asked once per session. The RPCs refuse a session that hasn't passed it (`aal2`). This login can change what every owner sees as paid, and it reads every restaurant's commission and phone. | **Decided** (Q2: yes), Ankit 2026-12-07 |
+| **AP5** | **The amount is never typed.** It is the server's figure: earnings plus adjustments. If Ankit sends a different amount (rounding, a goodwill credit, a deduction), he adds a credit or deduction line with a reason the restaurant sees. That re-prices the payout before he records it. PD7 stands: nothing is recorded that the orders and adjustments don't explain. | **Decided**, Ankit 2026-12-07 |
+| **AP6** | **Voids in the app are for regular payouts only.** An opening settlement is voided only in the SQL Editor. | **Decided**, Ankit 2026-12-07 |
+| **AP7** | **Opening settlements stay SQL-only.** They are once per restaurant and done (2026-12-06), and new restaurants don't need one. | **Decided**, Ankit 2026-12-07 |
+| **AP8** | **Undelivered orders from ended weeks are shown, not fixed, in the app:** order number, status, placed time, and a Call / WhatsApp button for the restaurant's own number. Resolving them stays with the owner ("Delivered" in their app) or `private.admin_cancel_order` in SQL. | **Decided**, Ankit 2026-12-07; an in-app admin cancel is a later step |
+| **AP9** | **`recorded_by` / `voided_by` on `restaurant_payouts`:** the admin's user id from the app, NULL from the SQL Editor. Only the admin sees it ("Recorded in the app by Ankit" / "Recorded in the SQL Editor"). | **Decided**, Ankit 2026-12-07 |
+| **AP10** | **Entry point:** a "RedLotus admin" row on Profile for admin accounts, the way owners get "Restaurant dashboard". `loginDestination` stays `/` for admins. | **Decided** (Q4: a Profile row), Ankit 2026-12-07 |
+| **AP11** | **No restaurant payment details (UPI ID, bank account) stored in v1.** | **Decided** (Q3: not in v1), Ankit 2026-12-07 |
 
 ---
 
-## 4. Concepts and definitions
+## 4. Screens
 
-### 4.1 Per order
+Phone first, because Ankit records right after the UPI transfer on the same phone; usable on desktop at up to 720 px wide. Amounts use Indian grouping (`₹1,12,578.81`) like the owner screens. All dates are IST and come from the server.
+
+### 4.1 `AdminShell` (layout route `/admin`)
+
+`ProtectedRoute role="admin"` wraps `AdminShell`, outside `CustomerShell`, like `OwnerShell`:
+- A header with "RedLotus admin" and a close button back to `/`.
+- Two tabs: **To pay** and **All payouts**. There is room for more tabs later; there is no bottom nav.
+- **Code gate (AP4).** Until the session has passed the second factor, the shell shows one screen:
+  - **No factor yet:** "Set up your authenticator app", with a QR code and the secret to type, then the first code. Enrolment happens only here.
+  - **Factor exists:** "Enter the 6-digit code from your authenticator app."
+  - This happens once per session. A wrong code says so; there is no lockout beyond Supabase's own.
+
+### 4.2 To pay (`/admin/payouts`)
 
 ```
-payable(o)       = o.status = 'completed' AND o.has_commission_snapshot
-amount(o)        = order_settlement.restaurant_payout
-                 = items_subtotal − commission − restaurant_funded_discount
-paid(o)          = o has a link row in a non-voided payout
-with_redlotus(o) = payable(o) AND NOT paid(o)
+┌ RedLotus admin ─────────────────────── ✕ ┐
+│  [ To pay ]   All payouts                │
+├──────────────────────────────────────────┤
+│  Week of 30 Nov – 6 Dec                  │
+│  Pay by Wed 9 Dec                        │
+│  ₹4,746.33 to pay · 7 restaurants        │
+│  ₹0.00 paid so far · as of 10:32 AM  ⟳   │
+├──────────────────────────────────────────┤
+│  NEEDS ATTENTION (1)                     │
+│  Hotel Aayat                 ₹1,481.13 › │
+│  1 order not delivered yet · Late        │
+├──────────────────────────────────────────┤
+│  TO PAY (6)                              │
+│  Hunger Lane                 ₹1,040.00 › │
+│  5 orders · 2 – 6 Dec                    │
+│  Brew & Bite                   ₹640.80 › │
+│  3 orders · 2 – 6 Dec                    │
+│  …                                       │
+├──────────────────────────────────────────┤
+│  PAID THIS WEEK (0)                      │
+├──────────────────────────────────────────┤
+│  NOTHING DUE (15)                      ▸ │
+└──────────────────────────────────────────┘
 ```
+*(Illustrative. The amounts are from 6 Dec; the Late and undelivered marks are made up to show the section.)*
 
-An order's life with respect to payouts:
+**The four sections:**
+- **Needs attention:** restaurants owed money that also have undelivered orders from ended weeks (`stuck_orders > 0`), or that are past Wednesday and unpaid.
+- **To pay:** `ready_amount > 0`, largest first.
+- **Paid this week:** a regular payout recorded for the window that ends last Sunday, with its amount, method and time.
+- **Nothing due:** collapsed. Restaurants with money only from this week show "₹X this week so far, due Wed 16 Dec".
+
+**Chips:** Late, N not delivered, Inactive (Ankit switched the restaurant off), Includes earlier orders.
+
+**Header totals:** to pay, paid this week, and this week so far (not due yet).
+
+Tapping a row opens §4.3. Refresh re-reads everything; the screen also refreshes when the app returns to the foreground (`appResume`).
+
+### 4.3 Pay a restaurant (`/admin/payouts/r/:restaurantId`)
 
 ```
-placed ─► in progress ─► delivered ──────────► paid (in payout P)
-  │            │          "With RedLotus"         │
-  │            └► declined / expired / cancelled  └─ P voided ─► back to "With RedLotus"
-  │               (never payable)
-  └─ placed before 16 Sep 2026 22:09 IST (no commission snapshot): never payable;
-     the restaurant collected that cash itself (RD18)
+┌ ‹  Hunger Lane                 📞  WhatsApp ┐
+│  Orders of Wed 2 – Sun 6 Dec 2026        │
+│  ⚠ Not one Monday–Sunday week            │
+├──────────────────────────────────────────┤
+│  Order value                  ₹1,200.00  │
+│  Commission                    −₹144.00  │
+│  Restaurant's own offers        −₹16.00  │
+│  Earnings                     ₹1,040.00  │
+│  + Add a credit or deduction             │
+│  ──────────────────────────────────────  │
+│  To pay                ₹1,040.00  [Copy] │
+├──────────────────────────────────────────┤
+│  5 orders                              ▾ │
+│   #AB12CD34 · Thu 3 Dec, 8:14 PM ₹208.00 │
+│   …                                      │
+├──────────────────────────────────────────┤
+│  [        Record payment        ]        │
+├──────────────────────────────────────────┤
+│  EARLIER PAYOUTS                         │
+│  Opening · 17 Sep – 1 Dec    ₹20,015.50  │
+└──────────────────────────────────────────┘
 ```
+*(Illustrative figures.)*
 
-`amount(o)` cannot change once the order is delivered. Items, commission and the offer share are snapshots, and no status leaves `completed`. So a payout's order amounts stay true for ever.
+**What it shows:**
+- It is the `admin_payout_preview` answer in words. The preview's **warnings** become `InlineNotice`s: not a full week, earlier orders included, orders not delivered yet (with their numbers), earlier orders left for later.
+- **Problems** (`can_record = false`) disable Record payment and say why: "Nothing to pay up to 6 Dec", or "Already paid: 30 Nov – 6 Dec (₹…, 9 Dec)" with a link to that payout.
+- **Orders:** every order the payout would settle, with number, placed time, amount and a "Carried over" tag.
+- **Call / WhatsApp** use the restaurant's own line (`restaurants.phone`, admin only), for the undelivered-orders case.
+- **Change the window**, collapsed under the orders: from / to dates and "Include earlier unpaid orders" (on by default). Each change re-previews. This is for a partial week, such as a restaurant leaving or the first week after the opening settlement.
+- **Add a credit or deduction (AP5):** kind, amount and reason ("The restaurant sees this"), optionally tied to one of the restaurant's orders. Lines can be removed before recording. Each change re-previews, so To pay is always the server's figure.
+- **Copy** puts the exact amount, e.g. `1040.00`, on the clipboard for the UPI app.
 
-Worked examples (12 % commission, the 06 §4.3 orders):
+### 4.4 Record payment (a `Sheet`)
 
-| Order | Order value | Discount, funded by | Commission | Your offer share | **Amount** |
-|---|---|---|---|---|---|
-| A1: no coupon | ₹300.00 | none | 12 % × 300 = ₹36.00 | ₹0 | **₹264.00** |
-| A2: RedLotus coupon WELCOME50 | ₹250.00 | ₹50, RedLotus | 12 % × 250 = ₹30.00 | ₹0 | **₹220.00** |
-| A3: the restaurant's ₹50-off offer | ₹400.00 | ₹50, restaurant | 12 % × 350 = ₹42.00 | ₹50.00 | **₹308.00** |
-
-A payout covering only these three orders pays **₹792.00**.
-
-### 4.2 Per restaurant (what the owner sees)
-
-| Term on screen | Definition |
+| Field | Rule |
 |---|---|
-| **With RedLotus** | Σ `amount(o)` over `with_redlotus(o)`: everything delivered and not yet paid |
-| **Ready for payout** | The part of With RedLotus placed **before this week's Monday** (weeks that have ended). Expected by the Wednesday after the latest such week. |
-| **This week so far** | The part of With RedLotus placed **this week** (Monday to now). Paid after the week ends. |
-| **In progress** | Orders not delivered yet. Not counted anywhere until delivered; shown as a small note. |
-| **Paid to you** | Σ `amount_paid` of the restaurant's non-voided payouts, the opening settlement included |
-| **Payout** | One transfer: a window, the orders it settled, optional adjustments, the amount paid, the date, the method and the reference |
-| **Carried over** | An order in a payout that was placed before the payout's window (delivered late, or in a gap between windows) |
+| Amount | Read only: the current To pay. Under it: "Sent a different amount? Close this and add a credit or deduction first." |
+| Method | `SegmentedControl`: UPI · Bank transfer · Cash · Other. Default UPI. |
+| UTR / reference | Required for UPI and bank transfer, optional for Other, hidden for Cash. 6–40 letters, digits, spaces, `/` or `-` (the DB CHECK). A Paste button. |
+| Paid at | Date and time, default now (IST). Not in the future, not before the window starts. Sent with an explicit `+05:30`, whatever the phone's time zone. |
+| Note for the restaurant | Optional, up to 200 characters. "The restaurant sees this." |
+| Internal note | Optional, up to 500 characters. "Only RedLotus sees this." |
 
-### 4.3 Identities (each one is a test, §12)
+The foot reads **"Record ₹1,040.00 by UPI to Hunger Lane for 2 – 6 Dec"**, and the button is busy while saving. On success the sheet closes, a notice says "Recorded. Hunger Lane can see it now.", and the To pay screen shows the row under Paid this week.
 
-```
-payout.amount_paid  = payout.earnings + payout.adjustments_total
-payout.earnings     = Σ link.amount              (its orders)
-link.amount         = order_settlement.restaurant_payout   (snapshot = live)
+### 4.5 All payouts (`/admin/payouts/all/:payoutId?`)
 
-Σ amount(o) over all payable orders of a restaurant
-                    = Σ link.amount over its non-voided payouts + With RedLotus
-```
+**The list:** every payout of every restaurant, newest recorded first, with Load more (keyset).
+- **Filters:** restaurant, status (all / paid / voided), kind (all / regular / opening).
+- **UTR search:** case-insensitive, exact or prefix. This answers "which payout was this UTR?".
+- **Each row:** restaurant, window, amount, method and reference, paid date, and a Voided badge.
 
-For any Earnings period, `earnings = paid + with_redlotus` over the delivered orders placed in that period.
+**Details** (a `Sheet` over the list, from the same route like the owner's `payouts/:id?`):
+- everything the owner sees;
+- the internal note;
+- "Recorded in the app by Ankit · 9 Dec, 11:32 AM" or "Recorded in the SQL Editor";
+- for a voided payout: voided by, when and why;
+- the adjustments, and the orders with Load more;
+- Copy UTR;
+- **Void payout**, for regular, paid entries only (AP6).
 
-### 4.4 The weekly cycle
+### 4.6 Void payout (a `Dialog`)
 
-```
-cycle(d) = [Monday of d's ISO week, Sunday of that week]     (IST dates)
-pay_by   = that Sunday + 3 days                              (Wednesday)
-```
+> **Void this payout?**
+> Its 5 orders go back to *With RedLotus*. Hunger Lane will see this entry as cancelled, with your reason.
+> Use this only for a recording mistake (wrong restaurant, wrong week, a typo in the UTR). If the money really went, keep this entry and fix it with a credit or deduction on the next payout.
+>
+> Reason (the restaurant sees it): [ … ] (3–200 characters)
+>
+> [ Keep it ] (default focus) · [ Void payout ] (danger)
 
-Example: an order placed Thu 3 Dec 2026 → cycle 30 Nov – 6 Dec → paid by Wed 9 Dec.
+### 4.7 States and copy
 
-The cycle is computed in one place, `private.payout_cycle(date)` (§6.1). Changing the cadence is a migration, never a client constant. The client never works out a cycle; the server returns every date (the same rule as Sales periods, 036).
+Loading shows skeletons. Errors show a banner with Try again, using `humaniseSupabaseError` for transport errors, never a raw message. Each server refusal has its own copy (`adminErrors.ts`):
 
----
-
-## 5. Data model (migration 041)
-
-### 5.1 `public.restaurant_payouts`, one row per transfer
-
-| Column | Type | Rule |
-|---|---|---|
-| `id` | `uuid` PK | `gen_random_uuid()` |
-| `restaurant_id` | `uuid` NOT NULL | FK `restaurants(id)` **ON DELETE RESTRICT** |
-| `kind` | `text` NOT NULL | `'regular'` or `'opening'` |
-| `period_from`, `period_to` | `date` NOT NULL | IST dates, inclusive; CHECK `period_from <= period_to` |
-| `order_count` | `integer` NOT NULL | ≥ 1 |
-| `carried_over_count` | `integer` NOT NULL | ≥ 0, ≤ `order_count` |
-| `order_value` | `numeric(10,2)` NOT NULL | Σ `items_subtotal` of its orders |
-| `commission` | `numeric(10,2)` NOT NULL | Σ commission |
-| `restaurant_funded_discount` | `numeric(10,2)` NOT NULL | Σ the restaurant's offer share |
-| `earnings` | `numeric(10,2)` NOT NULL | Σ `amount(o)` = `order_value − commission − restaurant_funded_discount` (CHECK) |
-| `adjustments_total` | `numeric(10,2)` NOT NULL DEFAULT 0 | Σ credits − Σ deductions |
-| `amount_paid` | `numeric(10,2)` NOT NULL | CHECK `= earnings + adjustments_total` and `>= 0` |
-| `paid_at` | `timestamptz` | When the money moved. NOT NULL for `regular`, NULL for `opening` |
-| `method` | `text` | `upi`, `bank_transfer`, `cash`, `other`. NOT NULL for `regular` |
-| `reference` | `text` | The UTR / transaction id, 6–40 characters. Required for `upi` and `bank_transfer` |
-| `note` | `text` | ≤ 200 characters. **Shown to the restaurant.** |
-| `internal_note` | `text` | ≤ 500 characters. **Never returned by an owner RPC.** |
-| `status` | `text` NOT NULL DEFAULT `'paid'` | `paid` or `voided` |
-| `voided_at`, `void_reason` | `timestamptz`, `text` | Both set if and only if `status = 'voided'`; reason 3–200 characters |
-| `recorded_at` | `timestamptz` NOT NULL DEFAULT `now()` | |
-
-Constraints and indexes:
-- **No overlapping paid windows per restaurant (PD13):**
-  `EXCLUDE USING gist (restaurant_id WITH =, daterange(period_from, period_to, '[]') WITH &&) WHERE (status = 'paid')`.
-  This needs `btree_gist` (`CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA extensions`). Assumption A1 (§13): confirm it installs on a preview branch. If it doesn't, the same rule moves into `record_payout` under its advisory lock, and `041_verify.sql` checks it.
-- One live opening settlement per restaurant: unique `(restaurant_id) WHERE kind = 'opening' AND status = 'paid'`.
-- One reference, one live payout (PD14): unique `(method, upper(reference)) WHERE status = 'paid' AND reference IS NOT NULL`. This catches the same UTR pasted for two restaurants.
-- `(restaurant_id, period_to DESC, id DESC)` for the owner's history (keyset).
-
-### 5.2 `public.restaurant_payout_orders`, which orders a payout settled
-
-| Column | Type | Rule |
-|---|---|---|
-| `payout_id` | `uuid` NOT NULL | FK `restaurant_payouts(id)` ON DELETE RESTRICT |
-| `order_id` | `uuid` NOT NULL | FK `orders(id)` ON DELETE RESTRICT |
-| `restaurant_id` | `uuid` NOT NULL | Copied; must equal the payout's and the order's |
-| `order_created_at` | `timestamptz` NOT NULL | For ordering and the "from an earlier week" label |
-| `order_value`, `commission_percent`, `commission`, `restaurant_funded_discount`, `amount` | `numeric` | Snapshot of `order_settlement` at recording (it can't change, §4.1; `041_verify` proves it) |
-| `carried_over` | `boolean` NOT NULL | `order_created_at` < start of the payout's window |
-| `voided` | `boolean` NOT NULL DEFAULT false | Set with the parent's void |
-
-PK `(payout_id, order_id)`. **The core guard is a unique index `(order_id) WHERE NOT voided`: an order can be in at most one live payout.** Index `(payout_id, order_created_at DESC, order_id DESC)` for the details list.
-
-### 5.3 `public.restaurant_payout_adjustments`
-
-| Column | Type | Rule |
-|---|---|---|
-| `id` | `uuid` PK | |
-| `payout_id` | `uuid` NOT NULL | FK, ON DELETE RESTRICT |
-| `kind` | `text` NOT NULL | `credit` (RedLotus pays more) or `deduction` (RedLotus pays less) |
-| `amount` | `numeric(10,2)` NOT NULL | CHECK `> 0` and `<= 100000` |
-| `reason` | `text` NOT NULL | 3–200 characters. **Shown to the restaurant.** |
-| `order_id` | `uuid` NULL | Optional FK to the order it concerns (for example, a compensated cancellation) |
-| `created_at` | `timestamptz` NOT NULL DEFAULT `now()` | |
-
-There is no subscription kind (PD2). Typical lines: "Order #AB12CD34 cancelled by RedLotus after cooking" (credit), "Rounding" (either way), "Correction for the 23–29 Nov payout" (either way).
-
-### 5.4 Integrity triggers (an append-only ledger)
-
-- `private.guard_payout_update` (BEFORE UPDATE on `restaurant_payouts`): the only allowed change is `status 'paid' → 'voided'` together with `voided_at` / `void_reason`. Any other change raises `PAYOUT_LOCKED:`. A voided row never changes again.
-- `private.guard_payout_link_update` (BEFORE UPDATE on `restaurant_payout_orders`): only `voided false → true`, and only when the parent is voided.
-- BEFORE DELETE on all three tables raises `PAYOUT_LOCKED: payouts are never deleted; void instead`.
-- `private.check_payout_link` (BEFORE INSERT on `restaurant_payout_orders`): the order is the payout's restaurant's, `completed`, and has a commission snapshot. This is defence in depth for a hand-made Table Editor insert. The functions already ensure it.
-- Adjustments: no UPDATE and no DELETE. They are inserted only in the same call that creates the payout.
-
-### 5.5 Grants and RLS (the 022 / 027 / 038 doctrine)
-
-- RLS **on** for all three tables, **no policies**.
-- `REVOKE ALL … FROM PUBLIC, anon, authenticated`; `GRANT ALL … TO service_role` (023: preview branches have restricted defaults, so the grant must be explicit).
-- No column grant to any client role: owners read through the RPCs in §8 and customers never see anything.
-- Every `private` function: `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, anon, authenticated` (as 037 does).
-- Owner RPCs: `REVOKE … FROM PUBLIC, anon`; `GRANT EXECUTE … TO authenticated, service_role`.
+| Server says | The screen says |
+|---|---|
+| `PAYOUT_AMOUNT_MISMATCH:` | "An order was delivered since this screen loaded. The amount is now ₹X. Check it before you record." The screen re-previews; nothing is recorded. |
+| `PAYOUT_OVERLAP:` | "This week is already recorded for Hunger Lane (2 – 6 Dec, ₹1,040.00)." Links to it. |
+| `PAYOUT_REFERENCE_USED:` | "This UTR is already on another payout." Links to it through the UTR search. |
+| `PAYOUT_WINDOW_INVALID:` / `PAYOUT_NOTHING_TO_PAY:` / `PAYOUT_INVALID:` / `PAYOUT_ALREADY_VOIDED:` | The text after the prefix, which 041 already writes as a sentence |
+| `NOT_ADMIN:` | "This account isn't a RedLotus admin." |
+| `MFA_REQUIRED:` | Opens the code gate (§4.1) |
 
 ---
 
-## 6. RedLotus operations (SQL Editor)
+## 5. Backend: migration `042_admin_payouts.sql`
 
-All in schema `private`: no client can call them and they run as the SQL Editor's role (like `private.admin_cancel_order`). Each one validates its input and answers in words. Expected problems raise a stable prefix so a mistake can't pass silently.
-
-### 6.1 Helpers
+### 5.1 Who recorded it (AP9)
 
 ```sql
 -- illustrative
--- The cycle containing an IST date: Monday, Sunday, the Wednesday after.
-CREATE FUNCTION private.payout_cycle(p_day date,
-  OUT cycle_from date, OUT cycle_to date, OUT pay_by date)
-LANGUAGE sql IMMUTABLE SET search_path = '' AS $$
-  SELECT d, d + 6, d + 9
-  FROM (SELECT p_day - (extract(isodow FROM p_day)::int - 1) AS d) x;
-$$;
-
--- Payable orders not in a live payout: the single definition of "With RedLotus".
-CREATE VIEW private.unpaid_settlement WITH (security_invoker = true) AS
-SELECT s.*
-  FROM public.order_settlement s
- WHERE s.status = 'completed'
-   AND s.has_commission_snapshot
-   AND NOT EXISTS (SELECT 1 FROM public.restaurant_payout_orders l
-                    WHERE l.order_id = s.id AND NOT l.voided);
+ALTER TABLE public.restaurant_payouts
+  ADD COLUMN IF NOT EXISTS recorded_by uuid REFERENCES public.users (id),
+  ADD COLUMN IF NOT EXISTS voided_by   uuid REFERENCES public.users (id);
 ```
 
-An IST date `d` starts at `d::timestamp AT TIME ZONE 'Asia/Kolkata'`. A window `[from, to]` is `[start(from), start(to + 1))`.
+- **`record_payout`** is re-created with the same signature and the same body verbatim, plus `recorded_by = auth.uid()`. In the SQL Editor `auth.uid()` is NULL. Inside a SECURITY DEFINER wrapper it still returns the caller, because it reads the request's JWT claims, not the role.
+- **`void_payout`** sets `voided_by = auth.uid()` the same way.
+- **`private.guard_payout_change`** must allow `voided_by` to change *only* on the paid → voided update. Its allow-list today is `status`, `voided_at` and `void_reason`. Without this change every void would fail with `PAYOUT_LOCKED:`.
+- **No `ON DELETE` action:** the guard forbids updates, so `SET NULL` could never run, and an admin's `users` row is never deleted.
+- `private.payout_json` (the owner shape) does **not** gain the new columns. Owners never see who recorded a payout.
 
-### 6.2 `private.payouts_due(p_today date DEFAULT IST today)`: the weekly to-do list
-
-One row per active restaurant with anything to pay or anything stuck:
-
-| Column | Meaning |
-|---|---|
-| `restaurant`, `restaurant_id` | |
-| `ready_amount`, `ready_orders` | Unpaid and delivered, placed before this week's Monday |
-| `window_from`, `window_to` | The suggested window: the day after the last paid window (or the first unpaid order's day) → last Sunday |
-| `earlier_orders` | How many of the ready orders are from before `window_from` (carried over) |
-| `this_week_amount`, `this_week_orders` | Not due yet |
-| `stuck_orders` | Orders of ended weeks still `accepted / preparing / out_for_delivery`. Resolve these before paying (ask the owner to mark them delivered, or `admin_cancel_order`). |
-| `last_payout` | The last paid window, amount and date |
-| `preview_sql` | A ready `select private.payout_preview(…)` line to copy |
-
-### 6.3 `private.payout_preview(p_restaurant_id, p_from DEFAULT last Monday, p_to DEFAULT last Sunday, p_include_earlier DEFAULT true, p_adjustments DEFAULT '[]')`
-
-Read only. Answers exactly what `record_payout` would settle:
-
-```json
-{
-  "restaurant": "Sharma Bhojnalaya",
-  "window": { "from": "2026-11-30", "to": "2026-12-06", "is_full_week": true },
-  "orders": 26, "carried_over": 1,
-  "order_value": 5300.00, "commission": 630.00, "restaurant_funded_discount": 50.00,
-  "earnings": 4620.00, "adjustments_total": 0.00,
-  "amount_to_pay": 4620.00,
-  "warnings": [
-    "1 order from 28 Nov was delivered late and is included (carried over).",
-    "1 order of this window is still Out for delivery and will NOT be paid now: #C41D08E7."
-  ],
-  "record_sql": "select private.record_payout('…', '2026-11-30', '2026-12-06', 4620.00, '<paid at>', 'upi', '<UTR>');"
-}
-```
-
-Warnings include: the window isn't one Monday–Sunday week; it overlaps a paid window (it would be refused); there are unpaid orders before the window (with `p_include_earlier => false` they are left for later); orders of the window are not delivered yet; nothing to pay.
-
-### 6.4 `private.record_payout(…)`: record a transfer
+### 5.2 The admin check
 
 ```sql
 -- illustrative
-CREATE OR REPLACE FUNCTION private.record_payout(
-  p_restaurant_id   uuid,
-  p_from            date,
-  p_to              date,
-  p_amount          numeric,
-  p_paid_at         timestamptz,
-  p_method          text,
-  p_reference       text,
-  p_note            text    DEFAULT NULL,   -- shown to the restaurant
-  p_adjustments     jsonb   DEFAULT '[]',   -- [{"kind":"credit","amount":120,"reason":"…","order_id":"…"}]
-  p_include_earlier boolean DEFAULT true,
-  p_internal_note   text    DEFAULT NULL    -- RedLotus only
-)
-RETURNS jsonb
-LANGUAGE plpgsql
-SET search_path = ''
-AS $$
-DECLARE
-  v_today date        := (now() AT TIME ZONE 'Asia/Kolkata')::date;
-  v_lo    timestamptz := p_from::timestamp       AT TIME ZONE 'Asia/Kolkata';
-  v_hi    timestamptz := (p_to + 1)::timestamp   AT TIME ZONE 'Asia/Kolkata';
-  v_ids uuid[]; v_n int; v_carried int;
-  v_value numeric; v_comm numeric; v_offer numeric; v_earn numeric; v_adj numeric;
-  v_id uuid;
+CREATE OR REPLACE FUNCTION private.require_admin()
+RETURNS void LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = '' AS $$
 BEGIN
-  -- One payout at a time per restaurant (a double Run in the SQL Editor).
-  PERFORM pg_advisory_xact_lock(hashtextextended('payout:' || p_restaurant_id::text, 0));
-
-  IF p_from IS NULL OR p_to IS NULL OR p_from > p_to OR p_to >= v_today
-     OR p_to - p_from > 91 THEN
-    RAISE EXCEPTION 'PAYOUT_WINDOW_INVALID: the window must have ended (last day before today, IST) and be at most 92 days';
+  IF auth.uid() IS NULL
+     OR NOT EXISTS (SELECT 1 FROM public.users u
+                     WHERE u.id = auth.uid() AND u.role = 'admin') THEN
+    RAISE EXCEPTION 'NOT_ADMIN: this account is not a RedLotus admin';
   END IF;
-  -- method / reference / paid_at checks (§6.7), then the adjustment lines:
-  v_adj := private.payout_adjustments_total(p_adjustments);   -- raises PAYOUT_INVALID: on a bad line
-  -- a friendlier message than the exclusion constraint's:
-  PERFORM private.assert_no_overlap(p_restaurant_id, p_from, p_to);   -- PAYOUT_OVERLAP: <window> (<id>)
-
-  -- ONE statement fixes the set, so the header and the links describe the same orders.
-  SELECT array_agg(u.id), count(*), count(*) FILTER (WHERE u.created_at < v_lo),
-         coalesce(sum(u.items_subtotal), 0), coalesce(sum(u.commission), 0),
-         coalesce(sum(u.restaurant_funded_discount), 0), coalesce(sum(u.restaurant_payout), 0)
-    INTO v_ids, v_n, v_carried, v_value, v_comm, v_offer, v_earn
-    FROM private.unpaid_settlement u
-   WHERE u.restaurant_id = p_restaurant_id
-     AND u.created_at < v_hi
-     AND (p_include_earlier OR u.created_at >= v_lo);
-
-  IF v_n = 0 THEN
-    RAISE EXCEPTION 'PAYOUT_NOTHING_TO_PAY: no delivered, unpaid orders up to %', p_to;
+  IF coalesce(auth.jwt() ->> 'aal', 'aal1') <> 'aal2' THEN       -- AP4
+    RAISE EXCEPTION 'MFA_REQUIRED: enter the code from your authenticator app';
   END IF;
-  IF round(v_earn + v_adj, 2) <> round(p_amount, 2) THEN
-    RAISE EXCEPTION 'PAYOUT_AMOUNT_MISMATCH: expected % for % orders (earnings %, adjustments %)',
-      round(v_earn + v_adj, 2), v_n, round(v_earn, 2), v_adj;
-  END IF;
-
-  INSERT INTO public.restaurant_payouts (restaurant_id, kind, period_from, period_to,
-         order_count, carried_over_count, order_value, commission, restaurant_funded_discount,
-         earnings, adjustments_total, amount_paid, paid_at, method, reference, note, internal_note)
-  VALUES (p_restaurant_id, 'regular', p_from, p_to, v_n, v_carried, v_value, v_comm, v_offer,
-          v_earn, v_adj, round(p_amount, 2), p_paid_at, p_method,
-          nullif(btrim(p_reference), ''), nullif(btrim(p_note), ''), nullif(btrim(p_internal_note), ''))
-  RETURNING id INTO v_id;
-
-  INSERT INTO public.restaurant_payout_orders (payout_id, order_id, restaurant_id, order_created_at,
-         order_value, commission_percent, commission, restaurant_funded_discount, amount, carried_over)
-  SELECT v_id, s.id, s.restaurant_id, s.created_at, s.items_subtotal, s.commission_percent,
-         s.commission, s.restaurant_funded_discount, s.restaurant_payout, s.created_at < v_lo
-    FROM public.order_settlement s
-   WHERE s.id = ANY (v_ids);      -- the unique (order_id) WHERE NOT voided index is the last guard
-
-  INSERT INTO public.restaurant_payout_adjustments (payout_id, kind, amount, reason, order_id)
-  SELECT v_id, a ->> 'kind', (a ->> 'amount')::numeric, btrim(a ->> 'reason'), (a ->> 'order_id')::uuid
-    FROM jsonb_array_elements(p_adjustments) a;
-
-  RETURN jsonb_build_object('ok', true, 'payout_id', v_id, 'orders', v_n,
-                            'carried_over', v_carried, 'amount_paid', round(p_amount, 2));
 END;
 $$;
 ```
 
-Why the amount must match (PD7): between the preview and the record, a late order can be delivered, and the set of orders grows. The mismatch error says so with the new figure. Ankit then either transfers the difference and records the new amount, or passes `p_include_earlier => false` to leave earlier orders for next week. Nothing is recorded that the money didn't cover.
+The role is read from `users` on every call, so removing someone's admin role takes effect immediately. It isn't cached in the JWT.
 
-### 6.5 `private.record_opening_settlement(p_restaurant_id, p_up_to date, p_note DEFAULT 'Paid outside the app')`
+### 5.3 The admin RPCs
 
-PD3's one-time entry. It settles every payable, unpaid order placed up to the end of `p_up_to`, as a `kind = 'opening'` payout. The window runs from the first such order's IST day to `p_up_to`. The amount is the computed earnings; there is no method, reference or `paid_at`. Refused if the restaurant already has a live opening settlement (`PAYOUT_OPENING_EXISTS:`) or if the window would overlap a paid one. It returns the order count and amount, so Ankit can check them against his books before going live. It can be run for all restaurants in one statement:
+All seven are in `public` because the client must reach them:
+- `SECURITY DEFINER` with `SET search_path = ''`;
+- `PERFORM private.require_admin()` as the first statement;
+- `REVOKE ALL … FROM PUBLIC, anon`, then `GRANT EXECUTE … TO authenticated, service_role` (the 023 doctrine).
 
-```sql
--- illustrative: the same date for everyone (§15 Q1)
-select r.name, private.record_opening_settlement(r.id, '2026-11-29')
-  from public.restaurants r
- where exists (select 1 from private.unpaid_settlement u
-                where u.restaurant_id = r.id
-                  and u.created_at < '2026-11-30'::timestamp at time zone 'Asia/Kolkata');
+They call the 041 functions and never repeat their rules.
+
+| RPC | Wraps | Returns |
+|---|---|---|
+| `admin_payouts_overview()` | `payouts_due(today)` LEFT JOINed onto **all** restaurants, plus this cycle's regular payouts | `{ as_of, cycle: {from, to, pay_by, past_pay_by}, totals: {to_pay, to_pay_restaurants, paid_this_cycle, this_week_so_far}, rows: [...] }`. Each row: `restaurant_id, name, is_active, phone, ready_amount, ready_orders, earlier_orders, window_from, window_to, stuck_orders, this_week_amount, this_week_orders, last_payout, paid_this_cycle, section` (`attention / to_pay / paid / nothing_due`, decided on the server so the app and SQL agree) |
+| `admin_payout_preview(p_restaurant_id, p_from, p_to, p_include_earlier, p_adjustments)` | `payout_preview` | The preview without `record_sql`, plus `restaurant: {name, phone, is_active}`, `orders: [...]` (the unpaid orders in scope: id, placed at, order value, commission %, commission, own-offer share, amount, carried over), `not_delivered: [...]` (the window's open orders: id, status, placed at) and `recent_payouts` (the last 5) |
+| `admin_record_payout(…11 arguments of record_payout…)` | `record_payout` | `{ ok, payout_id, orders, carried_over, amount_paid }` |
+| `admin_void_payout(p_payout_id, p_reason)` | `void_payout`; refuses `kind = 'opening'` (`PAYOUT_INVALID: void an opening settlement in the SQL Editor`, AP6) | `{ ok, payout_id, orders_back_with_redlotus }` |
+| `admin_list_payouts(p_filters jsonb, p_cursor jsonb, p_limit int)` | the table | `{ rows, next_cursor }`, keyset on `(recorded_at DESC, id DESC)`. Filters: `restaurant_id`, `status`, `kind`, `reference` (exact or prefix on `upper(reference)`). Rows: the owner shape plus `restaurant_name`, `internal_note`, `recorded_by_name`, `recorded_at` |
+| `admin_get_payout(p_payout_id)` | the table | One payout in full: the owner shape plus the internal note, recorded / voided by and at, and the adjustments with their order numbers |
+| `admin_payout_orders(p_payout_id, p_cursor, p_limit)` | the link rows | The owner `owner_payout_orders` shape, for any restaurant |
+
+- **Reference search:** `restaurant_payouts_reference_once` already indexes `upper(reference)` for live payouts. Voided ones are scanned, which is fine at this size.
+- **Size:** the whole ledger is a few rows per restaurant per week (about 1,000 a year at today's 22 restaurants), so nothing here needs more indexes.
+
+### 5.4 What doesn't change
+
+- The ledger tables keep **no client grant**; the admin reads them only through these RPCs.
+- RLS stays on with zero policies.
+- Owner RPCs, the Earnings RPCs, the push webhook and the SQL tools stay as they are, apart from the `recorded_by` / `voided_by` stamps.
+- No `private` function becomes client-callable: the wrappers are new functions, and `private` keeps no USAGE for clients.
+
+---
+
+## 6. Frontend
+
+### 6.1 Routes (`App.tsx`)
+
+```
+/admin                              → <Navigate to="/admin/payouts" replace>
+/admin/payouts                      → AdminPayoutsPage (To pay)
+/admin/payouts/r/:restaurantId      → RestaurantPayoutPage
+/admin/payouts/all/:payoutId?       → AllPayoutsPage (+ details sheet; one route so the list doesn't remount)
 ```
 
-### 6.6 `private.void_payout(p_payout_id, p_reason)`
+- All of them sit under one layout route: `<ProtectedRoute role="admin"><AdminShell /></ProtectedRoute>`.
+- **`ProtectedRoute` change:** today only `role="owner"` sends a signed-out visitor to `/partner/login`. `role="admin"` must do the same; the admin has no phone login.
+- **Profile change:** a "RedLotus admin" row for `profile.role === "admin"` (AP10).
 
-Sets `status = 'voided'`, `voided_at = now()` and the reason, and sets `voided = true` on its link rows, in one transaction. Its orders are immediately "With RedLotus" again. Refused for an already voided payout (`PAYOUT_ALREADY_VOIDED:`). Use it only for a recording mistake: wrong restaurant, wrong window, or a typo that passed the checks. **A real transfer that was wrong is fixed with an adjustment on the next payout, not a void**, because the money did move.
+### 6.2 Files
 
-### 6.7 Validation and error prefixes
-
-| Prefix | When |
+| File | What |
 |---|---|
-| `PAYOUT_WINDOW_INVALID:` | `from > to`, the window hasn't ended (`to ≥ today` IST), or it's longer than 92 days |
-| `PAYOUT_OVERLAP:` | Overlaps a paid window of the same restaurant (names it) |
-| `PAYOUT_NOTHING_TO_PAY:` | No delivered, unpaid orders in scope |
-| `PAYOUT_AMOUNT_MISMATCH:` | `p_amount ≠ earnings + adjustments` (gives the expected figure) |
-| `PAYOUT_INVALID:` | Unknown restaurant; method not one of the four; reference missing for UPI / bank, outside 6–40 characters or not `[A-Za-z0-9 /-]`; `paid_at` NULL, in the future (> now + 5 min) or before the window starts; an adjustment with a bad kind, amount or reason, or whose `order_id` isn't this restaurant's; `amount_paid < 0` |
-| `PAYOUT_REFERENCE_USED:` | The reference is on another live payout |
-| `PAYOUT_OPENING_EXISTS:` | A second opening settlement |
-| `PAYOUT_ALREADY_VOIDED:` | Voiding twice |
-| `PAYOUT_LOCKED:` | Any UPDATE / DELETE the triggers refuse |
+| `src/pages/admin/shell/AdminShell.tsx` (+ `.css`) | Header, tabs, the code gate |
+| `src/pages/admin/shell/MfaGate.tsx` | Enrol (QR + secret) and challenge, using `supabase.auth.mfa.*` |
+| `src/pages/admin/payouts/AdminPayoutsPage.tsx` | To pay (§4.2) |
+| `src/pages/admin/payouts/RestaurantPayoutPage.tsx` | Pay a restaurant (§4.3) |
+| `src/pages/admin/payouts/AdjustmentsEditor.tsx` | Credit / deduction lines |
+| `src/pages/admin/payouts/RecordPaymentSheet.tsx` | §4.4 |
+| `src/pages/admin/payouts/AllPayoutsPage.tsx`, `AdminPayoutDetailsSheet.tsx` | §4.5 |
+| `src/pages/admin/payouts/VoidPayoutDialog.tsx` | §4.6 |
+| `src/pages/admin/payouts/adminPayoutsApi.ts`, `adminPayoutTypes.ts` | Fetchers and strict parsers, like `payoutsApi.ts` |
+| `src/pages/admin/payouts/adminPayoutForm.ts` | Pure: the UTR rule (the DB CHECK's regex, one copy each side, tested against the same cases), IST `paid_at` building, the future / before-window checks, adjustment lines, can-submit |
+| `src/pages/admin/payouts/adminPayoutsView.ts` | Pure: section grouping, sorting, chips, totals wording |
+| `src/pages/admin/adminErrors.ts` | Prefix → copy (§4.7) |
+| `src/lib/payouts/payoutFormat.ts`, `payoutTypes.ts` | **Moved** from `src/pages/dashboard/payouts/` with no behaviour change, so the owner and admin chunks share pure code without one area importing the other |
 
-### 6.8 The weekly runbook (Ankit)
+### 6.3 Bundle invariant
 
-Monday or Tuesday, outside 12–2 PM and 7–9:30 PM:
-
-1. `select * from private.payouts_due();` lists who is owed what for last week.
-2. Clear `stuck_orders`: ask the owner to mark them delivered, or cancel with `private.admin_cancel_order(…)`.
-3. For each restaurant: run its `preview_sql`, read the warnings, and note `amount_to_pay`.
-4. Transfer exactly that amount by UPI / bank and copy the UTR.
-5. Run the `record_sql` with the real `paid_at` and UTR. The owner sees it at once (and gets a push from Phase D).
-6. Everything should be recorded by **Wednesday** (PD1). Owners see "Taking longer than usual" after that (PD16).
-
-Fixes:
-- Paid a little more or less than computed (rounding, a goodwill credit): record with `p_adjustments`, e.g. `'[{"kind":"credit","amount":120,"reason":"Order #AB12CD34 cancelled by RedLotus after cooking"}]'`.
-- Recorded for the wrong restaurant or window: `select private.void_payout('<id>', 'Recorded for the wrong restaurant');` then record again.
-- Restaurant leaving: one last payout with a partial window (allowed; the preview warns it isn't a full week).
-
-**Never edit these tables in the Table Editor.** The triggers refuse it, and the functions are the only supported path (same rule as `place_order` for orders).
+The admin pages are one lazy chunk group. `index` and the owner chunks must not import it. Check it after the build, the same way as for the owner dashboard. Add to CLAUDE.md: **customers and owners never download the admin chunk.**
 
 ---
 
-## 7. Launch: the opening balance (PD3)
+## 7. Security
 
-Without it, every order delivered since 16 Sep 2026 would show as "With RedLotus", which would be wrong and alarming. Sequence:
-
-1. Ankit gives the **last day each restaurant has been paid in full** (one date for all, or per restaurant: §15 Q1). The natural choice is a Sunday, e.g. **Sun 29 Nov 2026**, so the first regular payout is the week **30 Nov – 6 Dec, by Wed 9 Dec**.
-2. After `db push` of 041 and **before** the frontend merge: run `record_opening_settlement` per restaurant (§6.5).
-3. Check `payouts_due()` against Ankit's books: each restaurant's ready amount should be exactly what he still owes.
-4. Only then merge the frontend, so no owner ever sees a wrong balance.
-
-A restaurant onboarded later needs no opening settlement; its first payout starts at its first order.
-
----
-
-## 8. Owner API (SECURITY DEFINER RPCs)
-
-All `STABLE`, `SECURITY DEFINER`, `SET search_path = ''`, scoped by `private.caller_restaurant_id()` (no restaurant argument; anyone else gets `NOT_RESTAURANT_OWNER:`), `EXECUTE` for `authenticated` and `service_role` only. Timestamps go through `private.ist_iso`, and dates are `YYYY-MM-DD` (IST). **`internal_note` is never returned.** Nothing writes.
-
-### 8.1 `owner_payout_summary()`
-
-```json
-{
-  "as_of": "2026-12-15T10:15:00+05:30",
-  "with_redlotus": { "amount": 5700.10, "orders": 33, "oldest_order_at": "2026-12-05T20:41:00+05:30" },
-  "ready_for_payout": {
-    "amount": 3980.00, "orders": 22, "earlier_orders": 1,
-    "cycle_from": "2026-12-07", "cycle_to": "2026-12-13",
-    "pay_by": "2026-12-16", "late": false
-  },
-  "current_cycle": {
-    "amount": 1720.10, "orders": 11,
-    "cycle_from": "2026-12-14", "cycle_to": "2026-12-20", "pay_by": "2026-12-23"
-  },
-  "in_progress": { "orders": 2, "amount": 560.00 },
-  "paid": { "amount": 52326.75, "payouts": 2, "opening_amount": 47706.75 },
-  "last_payout": {
-    "id": "…", "kind": "regular", "amount_paid": 4620.00, "paid_at": "2026-12-09T11:30:00+05:30",
-    "period_from": "2026-11-30", "period_to": "2026-12-06", "method": "upi", "reference": "433812345678"
-  }
-}
-```
-
-- `ready_for_payout` covers ended weeks. Its `cycle_*` is **last** week, and `earlier_orders` counts ready orders from before it (carried over, or an overdue earlier week). `late` = today (IST) > `pay_by` and `amount > 0`. It is `null` when nothing is ready.
-- `in_progress.amount` is what those orders will add once delivered (their `restaurant_payout`; commission is snapshotted at placement).
-- `paid` excludes voided payouts. `last_payout` is the latest **regular** payout, else the opening settlement, else `null`.
-
-### 8.2 `owner_list_payouts(p_cursor jsonb DEFAULT NULL, p_limit int DEFAULT 20)`
-
-Newest first, keyset on `(period_to, id)`, at most 50 a page, voided entries included (PD10). Each row:
-
-```json
-{ "id": "…", "kind": "regular", "status": "paid",
-  "period_from": "2026-11-30", "period_to": "2026-12-06",
-  "orders": 26, "carried_over_orders": 1,
-  "earnings": 4620.00, "adjustments_total": 0.00, "amount_paid": 4620.00,
-  "paid_at": "2026-12-09T11:30:00+05:30", "method": "upi", "reference": "433812345678",
-  "void_reason": null }
-```
-
-Errors: `INVALID_CURSOR:`.
-
-### 8.3 `owner_get_payout(p_payout_id uuid)`
-
-The row above plus `order_value`, `commission`, `restaurant_funded_discount`, `note`, `voided_at` and `adjustments: [{ kind, amount, reason, order_short_id }]`. Another restaurant's id, or an unknown one, gets `PAYOUT_NOT_FOUND:`. It never says whether the id exists elsewhere.
-
-### 8.4 `owner_payout_orders(p_payout_id uuid, p_cursor jsonb DEFAULT NULL, p_limit int DEFAULT 50)`
-
-The payout's orders, newest first, keyset on `(order_created_at, order_id)`, at most 100 a page, from the link snapshots:
-
-```json
-{ "id": "…", "short_id": "#9F3A21C0", "created_at": "2026-12-03T19:12:00+05:30",
-  "order_value": 400.00, "commission_percent": 12, "commission": 42.00,
-  "restaurant_funded_discount": 50.00, "amount": 308.00, "carried_over": false }
-```
-
-Errors: `PAYOUT_NOT_FOUND:`, `INVALID_CURSOR:`.
-
-### 8.5 Changes to the Earnings RPCs (038's bodies, same signatures)
-
-`CREATE OR REPLACE` with 038's bodies verbatim plus keys at the end. Old app bundles ignore unknown keys, so nothing breaks before the OTA.
-- `owner_financial_summary`: `earnings.paid` and `earnings.with_redlotus` for the period's delivered orders (§4.3: they add up to `earnings.earnings`).
-- `owner_earnings_orders`: each row gains `payout: { "status": "paid" | "with_redlotus", "payout_id", "paid_at" }`, or `null` for orders that aren't payable (not delivered, or before the cutover).
+- **The server decides.** `require_admin()` runs first in every admin RPC; a customer or owner calling one gets `NOT_ADMIN:`, and anon has no EXECUTE.
+- **The admin role can't be self-assigned.** `users.role` is excluded from client write grants (024), so an admin is made only in the Table Editor.
+- **The second factor (AP4).** TOTP through Supabase Auth: enrolment happens on first entry, and the session must be `aal2` for every admin RPC.
+  - **Lost phone:** remove the factor in Dashboard → Authentication → Users, then enrol again. The SQL Editor runbook always works meanwhile.
+  - **Before release:** check in the Dashboard that TOTP is enabled for the project.
+- **Data only the admin sees:** every restaurant's commission, its own phone line, and the internal notes. These come only from admin RPCs; owner RPCs are unchanged, so an owner still can't see another restaurant's figures or any internal note.
+- **Audit:** `recorded_by` / `voided_by` with `recorded_at` / `voided_at`. The SQL Editor path leaves the user columns NULL, which reads "Recorded in the SQL Editor".
+- **No new client table or column grants.** The ledger stays unreadable by construction (the 022 / 027 / 041 doctrine).
+- **Double submits** are harmless. 041's advisory lock serialises payouts per restaurant, and the second of two identical submits hits `PAYOUT_OVERLAP:` (same week) or `PAYOUT_REFERENCE_USED:` (same UTR).
 
 ---
 
-## 9. Owner UI
+## 8. Edge cases
 
-### 9.1 Route and navigation
-
-- `/dashboard/payouts/:id?`: **one** route, like `/dashboard/orders/:id?`, so opening a payout's details doesn't remount the list. Lazy owner chunk inside `OwnerShell` (customers never download it). `:id` opens `PayoutDetailsSheet`.
-- `OwnerTabs`: Orders · History · Menu · Sales · Earnings · **Payouts** · Offers · Reviews.
-- No figure on the live board or the Today strip (06 §11.2: kitchen staff share the phone). Nothing is cached on the device. Refresh on the Refresh button, Try again and an app resume (`onAppResume`).
-
-### 9.2 Page layout (phone first, Tue 15 Dec, a week after the first regular payout)
-
-```
-Payouts                                                [↻ Refresh]
-
-┌ With RedLotus ────────────────────────────────────────────────┐
-│ ₹5,700.10                                                     │
-│ 33 delivered orders not paid yet                              │
-│ ───────────────────────────────────────────────────────────── │
-│ Ready for payout · 7 – 13 Dec                  ₹3,980.00      │
-│   Expected by Wed 16 Dec                                      │
-│   Includes 1 order delivered after its week                   │
-│ This week so far · 14 – 20 Dec                 ₹1,720.10      │
-│   Paid after the week ends, by Wed 23 Dec                     │
-│ ⓘ 2 orders in progress (₹560.00) are added once delivered     │
-└───────────────────────────────────────────────────────────────┘
-
-┌ Paid to you ──────────────────────────────────────────────────┐
-│ ₹52,326.75 since 16 Sep 2026                                  │
-│ Last payout ₹4,620.00 · Wed 9 Dec · UPI · Ref 433812345678 ⧉  │
-└───────────────────────────────────────────────────────────────┘
-
-▸ How payouts work
-
-Payout history
-  30 Nov – 6 Dec 2026     ₹4,620.00   [Paid] 9 Dec          ›
-  16 Sep – 29 Nov 2026    ₹47,706.75  Settled before payout tracking ›
-  [Load more]
-```
-
-From 1024 px: the two cards side by side, the history below as a table (Window · Orders · Amount · Paid on · Reference).
-
-**How payouts work** (disclosure):
-> RedLotus collects the cash for your delivered orders. Each week's orders (Monday to Sunday) are paid to you by the following Wednesday. Each order pays its order value minus RedLotus's commission and your own offers, the same as on Earnings. Orders count once they're delivered. Your monthly subscription is billed separately and is never taken from a payout.
-
-### 9.3 Payout details (`PayoutDetailsSheet` on the shared `Sheet`)
-
-```
-Payout · 30 Nov – 6 Dec 2026                        [Paid]
-Paid on Wed 9 Dec 2026, 11:30 AM · UPI
-Reference 433812345678                                 [Copy]
-
-Order value (26 delivered orders)                 ₹5,300.00
-Commission                                        −₹630.00
-Your offers                                        −₹50.00
-Earnings                                          ₹4,620.00
-Adjustments                                          ₹0.00
-Amount paid                                       ₹4,620.00
-
-Orders
-  #9F3A21C0 · Thu 3 Dec, 7:12 PM   ₹400 − ₹42 − ₹50 =  ₹308.00 ›
-  #1B77E0A2 · Sat 28 Nov · from an earlier week        ₹264.00 ›
-  [Load more]
-```
-
-- Each order row links to `/dashboard/orders/:id`.
-- Adjustments are one line each, with sign, amount and reason ("Credit +₹120.00: Order #AB12CD34 cancelled by RedLotus after cooking").
-- The `note` shows under the header when present.
-- A voided payout shows the badge **Cancelled entry**, the reason, and "These orders are back in With RedLotus". Its amount isn't counted in Paid to you.
-- The opening settlement shows "Settled before payout tracking · Paid outside the app", with no reference and no date, and its order list.
-
-### 9.4 States and copy
-
-| State | What shows |
+| Case | What happens |
 |---|---|
-| Loading | Skeleton cards (as Earnings) |
-| Error | `EmptyState` "Couldn't load your payouts" + Try again; `NOT_RESTAURANT_OWNER:` → `OnboardingIncomplete` |
-| Failed refresh | Figures stay, with `InlineNotice` "Couldn't refresh. These figures may be out of date." |
-| No delivered orders ever | `EmptyState` "No payouts yet": "When your orders are delivered, your earnings collect here and RedLotus pays them every week." |
-| With RedLotus = 0 | "Nothing with RedLotus right now. You're paid up to Sun 6 Dec." |
-| `ready_for_payout.late` | `InlineNotice` (warning): "Your payout for 7 – 13 Dec is taking longer than usual. Questions? WhatsApp RedLotus" (`WHATSAPP_PARTNER_HELP`, `src/lib/contact.ts`) |
-| `earlier_orders > 0` | "Includes N order(s) delivered after their week" |
-
-Words, never colour alone: **Paid** (success badge), **Cancelled entry** (neutral badge), **With RedLotus** (neutral). Deductions carry a minus sign and a label. The amounts use `formatRupees`. The reference's Copy button has `aria-label="Copy reference number"` and announces "Copied" in the shell's polite live region.
-
-### 9.5 Files
-
-```
-src/pages/dashboard/payouts/
-  PayoutsPage.tsx            route component: summary + history, Refresh, resume
-  WithRedLotusCard.tsx       balance, ready / this week, in-progress note, late notice
-  PaidToYouCard.tsx          total paid, last payout with Copy
-  PayoutHistoryList.tsx      keyset "Load more" (rows → ?id)
-  PayoutDetailsSheet.tsx     breakdown, adjustments, orders (keyset)
-  payoutsApi.ts              every payout RPC call (components never build queries)
-  payoutTypes.ts             response types
-  payoutFormat.ts            window labels ("30 Nov – 6 Dec", across months / years),
-                             "Expected by Wed 9 Dec", status words, method names
-  payoutFormat.test.ts, payoutsPage.test.tsx
-  Payouts.css
-```
-
-Reuse: `Card`, `Badge`, `Button`, `ListRow`, `Sheet`, `EmptyState`, `InlineNotice`, `Skeleton`, `formatRupees`, `ownerError()` (add `PAYOUT_NOT_FOUND:` copy), `shortOrderId`.
-
-### 9.6 Earnings page changes
-
-- `NOT_INCLUDED_TEXT` (`earningsFormat.ts`) becomes: "Earnings before taxes. Your subscription is billed separately. RedLotus pays your earnings every week; see Payouts."
-- `EarningsCard`: under Your earnings, "Paid ₹X · With RedLotus ₹Y" (from §8.5) with a link to Payouts.
-- `EarningsOrdersTable`: delivered rows get **Paid · 9 Dec** or **With RedLotus**. "Paid" links to that payout.
-
-### 9.7 Push on a recorded payout (Phase D)
-
-- A Database Webhook on `public.restaurant_payouts` INSERT → `send-push` (the same `X-Cron-Secret` header as the orders webhook). This is set up by hand per environment, like the existing one.
-- `send-push` gets a third payload branch, `table: "restaurant_payouts"`. It skips `kind = 'opening'`, looks up the owner (`restaurants.owner_id`) and pushes on the normal `orders` channel (not the loud `owner_orders`):
-  **"Payout sent: ₹4,620.00"**, "For orders of 30 Nov – 6 Dec. UPI ref 433812345678." `data.url = /dashboard/payouts/<id>`. Coerce numerics (they can arrive as strings, as the orders branch already does).
-- A void sends nothing: the entry changes on the screen with its reason.
-- After the merge, check that `send-push` actually deployed (`npx supabase functions list`; the PR #68 merge deployed nothing).
+| An order is delivered between the preview and Record | `PAYOUT_AMOUNT_MISMATCH:`. The screen re-previews and shows the new amount. Ankit transfers the difference, or adds a deduction if he means to pay it next week, then records. |
+| Double tap, or the same payment recorded on two devices | The first wins. The second gets `PAYOUT_OVERLAP:`, and the screen shows "Already recorded" with a link. |
+| The network drops after Record is tapped | The outcome is unknown. The sheet stays open with "Couldn't confirm. Checking…" and re-reads the preview. If the window is now paid, it shows Recorded; otherwise Record is enabled again. A repeat can't create a second payout (row above). |
+| A typo in the UTR, found later | Void it ("Wrong UTR") and record it again for the same week. The owner sees the cancelled entry and the new one. |
+| Money sent to the wrong restaurant | Void the record on the restaurant that didn't get the money; its orders go back to With RedLotus and are paid again properly. Recover the money from the restaurant that got it, outside the app or as a deduction on its next payout. |
+| Orders from an ended week not delivered yet | Shown on the pay screen with their numbers. Recording is still allowed (they aren't paid now), and they go into a later payout once delivered. |
+| Past Wednesday, unpaid | A "Late" chip and the Needs attention section. Owners already see "Taking longer than usual" (041 PD16). |
+| Inactive restaurant with money due | Listed with an "Inactive" chip and paid the same way (e.g. Bistro Nawalgarh after its last orders). |
+| Partial week (first week after the opening settlement, a restaurant leaving) | Allowed. The preview's "not one Monday–Sunday week" warning is shown. |
+| The phone is not on IST | Every date comes from the server, and `paid_at` is sent with `+05:30`. |
+| Recording the next day | Ankit changes Paid at (default now). Before the window start and future times are refused. |
+| Trying to void an opening settlement in the app | No Void button. The RPC refuses as well (AP6). |
+| The SQL Editor and the app used at once | The same functions and the same locks. Whatever is recorded first wins. |
 
 ---
 
-## 10. Security and integrity
+## 9. Testing
 
-- **Isolation:** owners see only their restaurant (`private.caller_restaurant_id()`), only through the §8 RPCs. A payout id from another restaurant answers `PAYOUT_NOT_FOUND:`, the same as a missing one.
-- **Customers can't read anything:** no grant on the tables. Every owner RPC refuses a non-owner. Commission stays unreadable by customers (022).
-- **Nobody can write from a client:** the write functions live in `private` (no USAGE for API roles). The tables carry no client grant.
-- **Double payment is unrepresentable:** an order can sit in at most one live payout (partial unique index); paid windows can't overlap (exclusion constraint); a UTR can't be reused (unique index); a concurrent second `record_payout` for the same restaurant waits on the advisory lock, then finds nothing to pay.
-- **Money can't drift:** the header CHECKs tie `amount_paid` to earnings + adjustments. Per-order amounts are snapshots of immutable figures. The recorded amount must match to the paisa (PD7).
-- **Append-only:** no UPDATE except the void, no DELETE (triggers). A void keeps the row and its links, so the history of what was recorded stays intact.
-- **Privacy on shared phones:** the same posture as Earnings (06 §11.2). Payouts appear only on their page, nothing is cached on the device, and the push names an amount (owners asked to see payouts; §15 Q5 asks whether the push should hide it).
-- **Old app versions:** unaffected (new keys only; new RPCs are called only by the new bundle).
+**Database:**
+- **`supabase/ops/042_verify.sql`** (read only):
+  - grants: anon can't execute, authenticated can;
+  - `require_admin()` exists;
+  - `recorded_by` / `voided_by` exist and are not in the owner JSON;
+  - the guard lets `voided_by` change only on void;
+  - the ledger still has no client grant.
+- **`supabase/ops/042_e2e.sql`** (one never-committed transaction, on a preview branch or PGlite):
+  - an admin with `aal2` runs overview, preview, record, list, get, orders and void;
+  - `recorded_by` / `voided_by` are the admin from the wrappers and NULL from the SQL tools;
+  - a customer and an owner get `NOT_ADMIN:`, and an admin at `aal1` gets `MFA_REQUIRED:`;
+  - anon is refused;
+  - an opening void is refused through the app path;
+  - mismatch, overlap and UTR refusals pass through unchanged;
+  - owner RPC answers carry no new fields;
+  - the overview's sections agree with `payouts_due()`.
+- **Regression:** `041_e2e.sql` must still pass 99 of 99, because 042 re-creates `record_payout` and `void_payout`.
+
+**Frontend:**
+- **Unit tests:** `adminPayoutForm` (UTR cases mirrored from the DB, `paid_at` from a non-IST phone, the boundaries), `adminPayoutsView` (sections, sorting, totals, late), the parsers, `adminErrors`.
+- **Render tests:** each page's states; the pay screen (warnings, problems disable Record, orders, re-preview on a new adjustment); `RecordPaymentSheet` (UTR required for UPI and bank, hidden for cash, busy, mismatch → re-preview, unknown outcome → re-check); `VoidPayoutDialog` (reason required, focus on Keep it); `MfaGate`; `ProtectedRoute` sending a signed-out visitor of `/admin` to `/partner/login`.
+- **Build:** the admin chunk is separate from `index` and from the owner chunks.
+
+**Manual:** on the preview deployment, with an admin test account enrolled in TOTP, record, look up and void one payout end to end, on a phone.
 
 ---
 
-## 11. Edge cases
+## 10. Rollout
 
-| # | Case | Behaviour |
+1. ~~Ankit answers §13 and approves AP1–AP11.~~ Done 2026-12-07: all as recommended.
+2. Branch `feat/admin-payouts`: migration 042, the screens, version **1.11.0**.
+3. On the PR's preview branch: `042_verify`, `042_e2e` and `041_e2e`.
+4. Ankit reviews the PR.
+5. **`db push` 042 first.** The new screens call the new RPCs; the app owners have today is unaffected. Then run `042_verify` on production.
+6. Merge: Vercel and OTA 1.11.0. Check with `npx supabase functions list` that no function needed redeploying (none changes here).
+7. Make sure Ankit's admin account has `role = 'admin'` (Table Editor), open `/admin` and enrol the authenticator app.
+8. The SQL runbook stays as the fallback. 041 §6.8 is updated to say "the app first".
+
+The **2–6 Dec payouts (due Wed 9 Dec)** go through the SQL runbook: this won't be built and reviewed by then.
+
+### 10.1 Docs to update with the implementation
+
+- **CLAUDE.md:**
+  - the routes table gets `/admin/payouts`;
+  - the "No `/admin` routes" rule is narrowed (AP1);
+  - the chunk invariant (§6.3);
+  - migrations 001–042;
+  - `ProtectedRoute`'s admin redirect.
+- **A new `.claude/rules/admin.md`** for `src/pages/admin/**`, with the rules of §5 and §7.
+- **`restaurant_payouts_plan.md`:** §6.8 says "the app first".
+- `.claude/rules/database.md`: the RLS / grants line for the admin RPCs.
+
+---
+
+## 11. Phases
+
+| Phase | Scope |
+|---|---|
+| **A: Backend (042)** | Columns, guard, the stamps, `require_admin`, the seven RPCs, verify / e2e |
+| **B: To pay + Pay a restaurant + Record** | §4.1–4.4, the code gate (AP4). This is the part that replaces the runbook. |
+| **C: All payouts + Void** | §4.5–4.6 |
+
+A, B and C ship together as 1.11.0 unless Ankit wants B first, in which case C is a later minor.
+
+---
+
+## 12. Out of scope
+
+- **Sending money from the app** through a payouts API (RazorpayX, Cashfree Payouts). That needs a business payouts account with KYC, stored bank details for every restaurant, a fee per transfer and handling for failed or reversed transfers. It also breaks the v1 "no payment gateway" rule. Revisit when the number of restaurants makes manual transfers slow.
+- **Storing restaurants' UPI IDs or bank details** and "Pay with UPI app" links (§13 Q3).
+- Opening settlements in the app (AP7); voiding them in the app (AP6).
+- Cancelling undelivered orders from the app (AP8).
+- Other admin tools (restaurants, menus, coupons, commissions, offers): still the Dashboard.
+- A CSV export of payouts for the accounts (§13 Q5).
+- Several admins with different permissions.
+
+---
+
+## 13. Questions for Ankit (answered)
+
+Answered by Ankit on 2026-12-07: Q1–Q5 **as recommended**.
+
+| # | Question | Answer |
 |---|---|---|
-| E1 | Placed Sun 23:58, delivered Mon 00:20 | Belongs to the week it was **placed** (PD5) |
-| E2 | Still "Out for delivery" when the week is paid | Not paid. The preview warns. Paid in a later payout once delivered, as "from an earlier week" (PD6) |
-| E3 | Declined / expired / cancelled by the customer | Never payable |
-| E4 | Cancelled by RedLotus after the kitchen accepted | Not payable. Compensation, if any, is a credit adjustment (PD9, §15 Q2) |
-| E5 | Placed before the 16 Sep 2026 cutover | Never payable (the restaurant collected that cash, RD18) |
-| E6 | 0 % commission snapshot (16–17 Sep) | Payable, at the full order value |
-| E7 | Restaurant-funded offer / BOGO (038, 039) | Already net in `restaurant_payout` |
-| E8 | RedLotus coupon or festival discount | RedLotus pays it; the restaurant's amount is unchanged |
-| E9 | Commission renegotiated | Past orders keep their snapshot; payouts unchanged |
-| E10 | A week with no delivered orders | No payout; nothing ready |
-| E11 | Late order delivered between preview and record | `PAYOUT_AMOUNT_MISMATCH:` with the new figure (§6.4) |
-| E12 | The same payout recorded twice | The second call waits on the lock, then fails `PAYOUT_OVERLAP:` (or `PAYOUT_NOTHING_TO_PAY:`, or `PAYOUT_REFERENCE_USED:`) |
-| E13 | Wrong restaurant / window recorded | `void_payout`, then record again |
-| E14 | The real transfer was wrong | Adjustment on the next payout (the money did move) |
-| E15 | Restaurant deactivated or leaving | Still paid; a partial last window is allowed |
-| E16 | Restaurant changes owner account | Payouts belong to the restaurant; the new owner sees the history |
-| E17 | Gap between windows | Gap orders are included in the next payout as carried over (with `p_include_earlier`, the default) |
-| E18 | Recording on Sunday for the week ending today | Refused: the window hasn't ended (PD13) |
-| E19 | One transfer split into two UTRs | One payout; the reference field holds both ("UTR1 / UTR2", ≤ 40 characters) |
-| E20 | Amount with paise | Supported to the paisa (UPI and bank transfers carry paise) |
-
----
-
-## 12. Reconciliation and testing
-
-### 12.1 Invariants (`041_verify.sql`, read only, any environment)
-
-1. Per payout: `amount_paid = earnings + adjustments_total`; `earnings = order_value − commission − restaurant_funded_discount`; `order_count` = its link rows; `earnings` = Σ link `amount`; `adjustments_total` = Σ signed adjustments.
-2. Per link: `amount` = the order's current `order_settlement.restaurant_payout`; the order is `completed`, has a snapshot and is the payout's restaurant's.
-3. No order in two live payouts; no two overlapping paid windows; no reused reference.
-4. Per restaurant: Σ payable `amount` = Σ live link `amount` + With RedLotus (the owner summary's figure).
-5. `payouts_due().ready_amount` = `owner_payout_summary().ready_for_payout.amount` for each restaurant.
-6. For any Earnings period: `earnings.paid + earnings.with_redlotus = earnings.earnings`.
-7. Grants: no `anon` / `authenticated` privilege on the three tables, the view or any `private` function; EXECUTE on the four owner RPCs for `authenticated` only (plus `service_role`). RLS on, zero policies.
-
-### 12.2 End to end (`041_e2e.sql`, one never-committed transaction, preview branch or PGlite harness, never production)
-
-| # | Scenario | Expected |
-|---|---|---|
-| P1 | The three §4.1 orders delivered in one week, recorded at ₹792.00 | One payout, 3 links, the amounts as in the table |
-| P2 | Same, recorded at ₹790.00 | `PAYOUT_AMOUNT_MISMATCH: expected 792.00` |
-| P3 | ₹790.00 with a ₹2.00 deduction "Rounding" | Accepted; `adjustments_total = −2.00` |
-| P4 | An order still `out_for_delivery` at record time, delivered later | Not in P1's payout; in the next one with `carried_over = true` |
-| P5 | Second record for the same window | `PAYOUT_OVERLAP:` |
-| P6 | Same UTR for another restaurant | `PAYOUT_REFERENCE_USED:` |
-| P7 | Window ending today / `from > to` / 100 days | `PAYOUT_WINDOW_INVALID:` |
-| P8 | Void P1 | Its orders are With RedLotus again; re-record succeeds; the voided row is unchanged |
-| P9 | UPDATE an amount / DELETE a payout | `PAYOUT_LOCKED:` |
-| P10 | Opening settlement up to a Sunday, then a second one | First OK (window = first order's day → that Sunday); second `PAYOUT_OPENING_EXISTS:` |
-| P11 | Pre-cutover order (no snapshot) / 0 % snapshot | Never included / included at full value |
-| P12 | Declined, expired, customer-cancelled, admin-cancelled orders | Never included |
-| P13 | Order placed 23:59:59 IST Sunday vs 00:00:00 IST Monday | Different weeks |
-| P14 | Owner A asks for owner B's payout | `PAYOUT_NOT_FOUND:` |
-| P15 | Customer / `anon` call the owner RPCs | `NOT_RESTAURANT_OWNER:` / permission denied |
-| P16 | `internal_note` set | Absent from every owner RPC answer |
-| P17 | Summary on Tue / Thu of a week with last week unpaid | `late = false` / `true` |
-| P18 | Invariants 1–6 after P1–P17 | All hold |
-
-### 12.3 Races (`041_race.md`, two SQL sessions)
-
-- Two `record_payout` calls for the same restaurant: the second waits on the advisory lock, then refuses.
-- `record_payout` while an owner marks an order delivered: the order is either in the payout or left for the next one, never half-recorded (the set is fixed in one statement; §6.4).
-- `void_payout` while `record_payout` runs for the same restaurant: serialised by the lock (void takes it too).
-
-### 12.4 Frontend tests
-
-- `payoutFormat.test.ts`: window labels (same month, across months, across years), the Wednesday copy, late copy, method names, status words.
-- `payoutsPage.test.tsx`: loading, error, empty, paid-up, late, carried-over note, voided entry, opening settlement, Load more, details sheet, Copy announcement.
-- `earnings.test.ts` / `earningsPage.test.tsx`: the new copy, the Paid / With RedLotus split and row chips.
-
----
-
-## 13. Assumptions to check during implementation
-
-| # | Assumption | How to check |
-|---|---|---|
-| A1 | `btree_gist` installs in `extensions` and the exclusion constraint works on `uuid` + `daterange` | Preview branch / PGlite. Otherwise move the rule into the function under the lock (§5.1) |
-| A2 | No `completed` order can change its settlement figures | Already true by snapshot rules (022, 036, 038); `041_verify` §12.1-2 proves it on live data |
-| A3 | The owner devices have the `orders` notification channel | Check `NativeBridge` / push channel setup before Phase D |
-| A4 | 038's Earnings bodies are the current ones (039 didn't replace them) | `grep` showed 039 doesn't touch them; recheck at implementation |
-
----
-
-## 14. Out of scope (v1)
-
-- **Automatic bank payouts** (for example RazorpayX / Cashfree Payouts). The natural next step: `record_payout` would then be called by the payout webhook instead of by hand.
-- **Taxes:** TDS / TCS / GST lines wait for the CA's answer (RD20, `v2_deferred_issues.md` §7.9). Adjustment lines can carry them later if needed.
-- **Downloadable statements / invoices (PDF).** The details sheet is the statement for now.
-- **Rider cash reconciliation** (G6): "With RedLotus" assumes the rider deposited the cash; that risk is RedLotus's, not the restaurant's.
-- **Bank / UPI details storage** for restaurants. Ankit keeps them; the payout stores only the reference.
-- **In-app payout disputes.** WhatsApp for now (partner number).
-- **An admin screen** (PD4) and a per-restaurant cadence.
-
----
-
-## 15. Questions for Ankit
-
-| # | Question | Needed by | Recommendation |
-|---|---|---|---|
-| **Q1** | Up to which date has each restaurant been paid in full? One date for everyone, or a list? | Launch (§7), not building | One Sunday for all, e.g. **Sun 29 Nov 2026**, if true for every partner |
-| **Q2** | When RedLotus cancels an order **after** the kitchen accepted (rider problem, customer unreachable), does the restaurant get paid for it? | PD9 | Pay the order's normal amount (value − commission) as a credit adjustment when it was already **Preparing** or **Out for delivery**. Nothing when it was only Accepted. This is the Zomato-style fairness rule. |
-| **Q3** | Is **Wednesday** the right "pay by" day? | PD1 | Yes: Monday for the report, Tuesday for transfers, Wednesday as slack |
-| **Q4** | Show the transfer reference (UTR) to owners? | §9.2 | Yes: owners match it against their bank statement |
-| **Q5** | May the "Payout sent" push show the amount on a shared phone's lock screen? | §9.7 | Yes (it's the owner's own money and they asked to track it); otherwise "A payout was sent. Tap to see it." |
-| **Q6** | Extend RD17 so Payouts also shows commission? | PD11 | Yes: statement-style, same as Earnings |
-| **Q7** | Approve PD5–PD16 as recommended? | Implementation | Yes |
-
----
-
-## 16. Rollout
-
-Each step waits for Ankit's manual review (never `db push`, merge, deploy or OTA a feature branch without it). No step runs during 12–2 PM or 7–9:30 PM IST.
-
-| Phase | What | Notes |
-|---|---|---|
-| **A: Backend (041)** | Tables, triggers, grants, `private` functions, owner RPCs, the two Earnings RPC updates. `supabase/ops/041_verify.sql`, `041_e2e.sql`, `041_race.md`, `041_rollback.sql` | Rehearse on the PR's preview branch or the PGlite harness; a `BEGIN … ROLLBACK` dry run on production only if Ankit asks |
-| **B: Opening balance** | After `db push`: `record_opening_settlement` per restaurant (Q1 dates), check `payouts_due()` against Ankit's books | **Before** the frontend merge (§7) |
-| **C: Frontend** | Payouts tab, details sheet, Earnings changes; version bump to the next minor (1.10.0) | Merge → Vercel production + Capgo OTA. db push must come first (the new screen calls the new RPCs). |
-| **D: Push** | `send-push` branch + the Database Webhook on `restaurant_payouts` (by hand) | Can ship with C or after |
-| **First payout** | Week 30 Nov – 6 Dec (if Q1 = 29 Nov), recorded by Wed 9 Dec with the runbook (§6.8) | Watch `041_verify` afterwards |
-
-**Rollback:** `041_rollback.sql` drops the owner RPCs and `private` functions and restores 038's Earnings bodies verbatim. It **keeps the three tables and their rows** (the ledger is a record of real transfers). The frontend hides the tab by reverting the route and tab entry.
-
-### 16.1 Docs and rules to update with the implementation
-
-- `CLAUDE.md`: the Routes table (`/dashboard/payouts`), the Database table list (three tables), migrations "001–041".
-- `.claude/rules/owner-dashboard.md`: route row, a **Payouts (041)** bullet (RPCs, error prefixes, verify / e2e / rollback); RD17 extended to Payouts.
-- `.claude/rules/database.md`: RLS summary lines for the three tables.
-- `restaurant-dashboard-enhancements/06`: G2 resolved; the §2.1 subscription correction.
-- `v2_deferred_issues.md` §7.2: done.
+| **Q1** | Which account is the admin? Does it already have `role = 'admin'`? | **Ankit's partner-login (email + password) account**, with `role = 'admin'` set in the Table Editor (check it before release, §10 step 7). One admin. |
+| **Q2** | Require an authenticator-app code for the admin area (AP4)? It adds one setup step and a code once per session. | **Yes.** This login can change what every restaurant sees as paid and reads everyone's commission. |
+| **Q3** | Store each restaurant's UPI ID (admin only) so the pay screen shows it with a Copy button? | **Not in v1.** Add it after a few weeks of using the screen, if finding UPI IDs turns out to be the slow part. Bank account details stay out of the app. |
+| **Q4** | How do you get to the admin area: a Profile row, or land on `/admin/payouts` after login? | **A Profile row.** Login keeps taking you to Home, so you still see the app as customers do. |
+| **Q5** | A monthly CSV export of payouts (restaurant, window, amount, method, UTR, date) for your accounts? | **Later.** The All payouts list and the SQL Editor cover it for now. |
